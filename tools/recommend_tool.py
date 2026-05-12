@@ -341,7 +341,7 @@ def build_recommendation_response(query: str) -> dict[str, Any]:
         "raw_query": query,
         "parsed_requirements": parsed,
         "summary": build_summary(parsed, candidates, recommendations),
-        "follow_up_questions": parsed.get("follow_up_questions", []),
+        "follow_up_questions": parsed.get("human_follow_up_questions") or parsed.get("follow_up_questions", []),
         "recommendations": recommendations,
     }
 

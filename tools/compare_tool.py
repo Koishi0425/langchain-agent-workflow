@@ -182,7 +182,7 @@ def build_comparison_response(query: str) -> dict[str, Any]:
             "compared_count": len(comparison_items),
             "ready_for_comparison": len(comparison_items) >= 2,
         },
-        "follow_up_questions": parsed.get("follow_up_questions", []),
+        "follow_up_questions": parsed.get("human_follow_up_questions") or parsed.get("follow_up_questions", []),
         "comparison_dimensions": build_comparison_dimensions(comparison_items),
         "observations": build_observations(comparison_items, parsed),
         "recommended_choice": build_recommended_choice(comparison_items),
