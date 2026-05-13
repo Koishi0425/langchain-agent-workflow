@@ -6,5 +6,6 @@ def get_llm(temperature: float = 0.1) -> ChatOpenAI:
         api_key=OPENAI_API_KEY,
         base_url=OPENAI_BASE_URL,
         model=LLM_MODEL,
-        temperature=temperature
+        temperature=temperature,
+        streaming=True,
     )

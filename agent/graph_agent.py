@@ -1,9 +1,12 @@
-from langchain_core.messages import BaseMessage, HumanMessage
-from langgraph.graph import StateGraph, START, END
+from collections.abc import Iterator
+
+from langchain_core.messages import AIMessageChunk, BaseMessage, HumanMessage
+from langgraph.graph import END, START, StateGraph
+
 from agent.base_agent import BaseAgent
-from workflow.state import AgentState
-from workflow.nodes import agent_think_node, tool_node, route_tools
 from utils.logger import logger
+from workflow.nodes import agent_think_node, route_tools, tool_node
+from workflow.state import AgentState
 
 
 class GraphAgent(BaseAgent):
@@ -20,7 +23,7 @@ class GraphAgent(BaseAgent):
         workflow.add_conditional_edges(
             "agent",
             route_tools,
-            {"tools": "tools", "__end__": END}
+            {"tools": "tools", "__end__": END},
         )
         workflow.add_edge("tools", "agent")
         return workflow.compile()
@@ -36,3 +39,26 @@ class GraphAgent(BaseAgent):
         answer = res["messages"][-1].content
         logger.info("GraphAgent 回答完成")
         return answer
+
+    def run_stream(self, query: str) -> Iterator[str]:
+        current_messages = [*self.messages, HumanMessage(content=query)]
+        final_messages: list[BaseMessage] | None = None
+
+        for mode, event in self.graph.stream(
+            {"messages": current_messages},
+            stream_mode=["messages", "values"],
+        ):
+            if mode == "messages":
+                chunk, metadata = event
+                if metadata.get("langgraph_node") != "agent":
+                    continue
+                if isinstance(chunk, AIMessageChunk) and not chunk.tool_call_chunks:
+                    content = chunk.content
+                    if isinstance(content, str) and content:
+                        yield content
+            elif mode == "values" and event.get("messages"):
+                final_messages = list(event["messages"])
+
+        if final_messages is not None:
+            self.messages = final_messages
+        logger.info("GraphAgent 流式回答完成")
