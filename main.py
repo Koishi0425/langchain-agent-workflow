@@ -19,6 +19,9 @@ if __name__ == "__main__":
             print("🤖 Agent回答：已清空当前会话上下文。")
             print("-" * 60)
             continue
-        answer = agent.run(user_input)
-        print("🤖 Agent回答：", answer)
+
+        print("🤖 Agent回答：", end="", flush=True)
+        for chunk in agent.run_stream(user_input):
+            print(chunk, end="", flush=True)
+        print()
         print("-" * 60)
