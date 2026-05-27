@@ -11,4 +11,5 @@ def get_llm(temperature: float = 0.1) -> ChatOpenAI:
         temperature=temperature,
         timeout=LLM_TIMEOUT,
         max_retries=LLM_MAX_RETRIES,
+        streaming=True,
     )

@@ -5,7 +5,7 @@ from langgraph.graph import END, START, StateGraph
 
 from agent.base_agent import BaseAgent
 from utils.logger import logger
-from workflow.nodes import agent_think_node
+from workflow.nodes import agent_think_node, route_tools, tool_node
 from workflow.state import AgentState
 
 
@@ -17,8 +17,15 @@ class GraphAgent(BaseAgent):
     def build_agent(self):
         workflow = StateGraph(AgentState)
         workflow.add_node("agent", agent_think_node)
+        workflow.add_node("tools", tool_node)
+
         workflow.add_edge(START, "agent")
-        workflow.add_edge("agent", END)
+        workflow.add_conditional_edges(
+            "agent",
+            route_tools,
+            {"tools": "tools", "__end__": END},
+        )
+        workflow.add_edge("tools", "agent")
         return workflow.compile()
 
     def reset(self) -> None:
@@ -31,7 +38,7 @@ class GraphAgent(BaseAgent):
         self.messages = list(res["messages"])
         answer = res["messages"][-1].content
         logger.info("GraphAgent 回答完成")
-        return str(answer)
+        return answer
 
     def run_stream(self, query: str) -> Iterator[str]:
         current_messages = [*self.messages, HumanMessage(content=query)]
@@ -45,7 +52,7 @@ class GraphAgent(BaseAgent):
                 chunk, metadata = event
                 if metadata.get("langgraph_node") != "agent":
                     continue
-                if isinstance(chunk, AIMessageChunk):
+                if isinstance(chunk, AIMessageChunk) and not chunk.tool_call_chunks:
                     content = chunk.content
                     if isinstance(content, str) and content:
                         yield content
