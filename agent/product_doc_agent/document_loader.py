@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
 
-import fitz
 from docx import Document
 from docx.table import Table
 from docx.text.paragraph import Paragraph
@@ -47,24 +46,12 @@ class LoadedDocument:
         parts: list[str] = []
         total = 0
         for block in self.blocks:
-            item = {
-                "block_id": block.block_id,
-                "block_type": block.block_type,
-                "source_location": block.source_location,
-                "text": block.text,
-            }
-            rendered = repr(item)
+            rendered = render_block_for_markdown_context(block)
             if total + len(rendered) > max_chars:
-                parts.append(
-                    repr(
-                        {
-                            "block_id": "context_truncated",
-                            "block_type": "warning",
-                            "source_location": {},
-                            "text": "文档内容较长，后续块已被截断。需要完整抽取时请提高 max_context_chars 或分批抽取。",
-                        }
-                    )
-                )
+                remaining = max_chars - total
+                if remaining > 120:
+                    parts.append(rendered[: remaining - 60].rstrip())
+                parts.append("<!-- block:context_truncated -->\n文档内容较长，后续块已被截断。需要完整抽取时请提高 max_context_chars 或分批抽取。")
                 break
             parts.append(rendered)
             total += len(rendered)
@@ -117,13 +104,13 @@ class DocumentLoader:
         text = decode_text(raw)
         lines = [clean(line) for line in text.splitlines() if clean(line)]
         return [
-            DocumentBlock(
-                block_id=f"txt_line_{index:04d}",
-                block_type="text_line",
-                text=line,
-                source_location={"path": str(path), "paragraph_index": index},
-                metadata={},
-            )
+                    DocumentBlock(
+                        block_id=f"txt_line_{index:04d}",
+                        block_type="text_line",
+                        text=line,
+                        source_location={"path": str(path), "paragraph_index": index},
+                        metadata={"markdown": line, "source_anchor": f"block:txt_line_{index:04d}"},
+                    )
             for index, line in enumerate(lines)
         ]
 
@@ -149,31 +136,50 @@ class DocumentLoader:
                             "paragraph_index": paragraph_index,
                             "body_index": body_index,
                         },
-                        metadata={},
+                        metadata={"markdown": text, "source_anchor": f"block:p_{paragraph_index:04d}"},
                     )
                 )
                 paragraph_index += 1
             elif isinstance(element, Table):
-                for row_index, row in enumerate(element.rows):
-                    cells = [clean(cell.text) for cell in row.cells]
-                    cells = collapse_repeated_cells(cells)
-                    if not any(cells):
-                        continue
-                    text = " | ".join(cells)
-                    blocks.append(
-                        DocumentBlock(
-                            block_id=f"t_{table_index:03d}_r_{row_index:04d}",
-                            block_type="table_row",
-                            text=text,
-                            source_location={
-                                "path": str(path),
-                                "table_index": table_index,
-                                "row_index": row_index,
-                                "body_index": body_index,
-                            },
-                            metadata={"cells": cells},
-                        )
+                rows = [[clean(cell.text) for cell in row.cells] for row in element.rows]
+                rows = rectangularize(rows)
+                if not any(any(cell for cell in row) for row in rows):
+                    table_index += 1
+                    continue
+                table_markdown = markdown_table(rows)
+                block_id = f"t_{table_index:03d}"
+                blocks.append(
+                    DocumentBlock(
+                        block_id=block_id,
+                        block_type="table",
+                        text=table_text(rows),
+                        source_location={
+                            "path": str(path),
+                            "table_index": table_index,
+                            "body_index": body_index,
+                        },
+                        metadata={
+                            "cells": rows,
+                            "rows": [
+                                {
+                                    "row_index": row_index,
+                                    "cells": row,
+                                    "source_location": {
+                                        "path": str(path),
+                                        "table_index": table_index,
+                                        "row_index": row_index,
+                                        "body_index": body_index,
+                                    },
+                                }
+                                for row_index, row in enumerate(rows)
+                            ],
+                            "markdown": table_markdown,
+                            "table_markdown": table_markdown,
+                            "source_anchor": f"table:{block_id}",
+                            "merged_cell_strategy": "forward_fill",
+                        },
                     )
+                )
                 table_index += 1
         return blocks
 
@@ -181,26 +187,49 @@ class DocumentLoader:
         blocks: list[DocumentBlock] = []
         with zipfile.ZipFile(path) as zf:
             shared_strings = read_shared_strings(zf)
-            for sheet_path in sorted(name for name in zf.namelist() if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")):
+            for sheet_index, sheet_path in enumerate(sorted(name for name in zf.namelist() if name.startswith("xl/worksheets/sheet") and name.endswith(".xml"))):
                 sheet_name = Path(sheet_path).stem
-                for row in read_sheet_rows(zf, sheet_path, shared_strings):
-                    text = " | ".join(row["cells"])
-                    blocks.append(
-                        DocumentBlock(
-                            block_id=f"{sheet_name}_r_{row['row_index']:04d}",
-                            block_type="sheet_row",
-                            text=text,
-                            source_location={
-                                "path": str(path),
-                                "sheet_name": sheet_name,
-                                "row_index": row["row_index"],
-                            },
-                            metadata={"cells": row["cells"]},
-                        )
+                rows = read_sheet_rows(zf, sheet_path, shared_strings)
+                if not rows:
+                    continue
+                matrix = [row["cells"] for row in rows]
+                table_markdown = markdown_table(matrix)
+                block_id = f"{sheet_name}_table_{sheet_index:03d}"
+                blocks.append(
+                    DocumentBlock(
+                        block_id=block_id,
+                        block_type="sheet_table",
+                        text=table_text(matrix),
+                        source_location={"path": str(path), "sheet_name": sheet_name},
+                        metadata={
+                            "cells": matrix,
+                            "rows": [
+                                {
+                                    "row_index": row["row_index"],
+                                    "cells": row["cells"],
+                                    "source_location": {
+                                        "path": str(path),
+                                        "sheet_name": sheet_name,
+                                        "row_index": row["row_index"],
+                                    },
+                                }
+                                for row in rows
+                            ],
+                            "markdown": table_markdown,
+                            "table_markdown": table_markdown,
+                            "source_anchor": f"table:{block_id}",
+                            "merged_cell_strategy": "forward_fill",
+                        },
                     )
+                )
         return blocks
 
     def _load_pdf(self, path: Path) -> list[DocumentBlock]:
+        try:
+            import fitz
+        except ModuleNotFoundError as exc:
+            raise RuntimeError("PDF 解析需要安装 PyMuPDF；只处理 docx/xlsx/txt 时不再需要提前加载该依赖。") from exc
+
         blocks: list[DocumentBlock] = []
         with fitz.open(path) as document:
             for page_index, page in enumerate(document):
@@ -213,7 +242,7 @@ class DocumentLoader:
                         block_type="pdf_page",
                         text=text,
                         source_location={"path": str(path), "page": page_index + 1},
-                        metadata={},
+                        metadata={"markdown": text, "source_anchor": f"block:pdf_page_{page_index + 1:04d}"},
                     )
                 )
         return blocks
@@ -259,17 +288,6 @@ def normalize_spaced_chinese_label(text: str) -> str:
     return re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", text)
 
 
-def collapse_repeated_cells(cells: list[str]) -> list[str]:
-    result: list[str] = []
-    previous: str | None = None
-    for cell in cells:
-        if cell == previous:
-            continue
-        result.append(cell)
-        previous = cell
-    return result
-
-
 def iter_document_blocks(document: Document) -> list[Paragraph | Table]:
     """Yield top-level paragraphs and tables in the order they appear in a docx body."""
     body = document.element.body
@@ -299,15 +317,30 @@ def read_shared_strings(zf: zipfile.ZipFile) -> list[str]:
 def read_sheet_rows(zf: zipfile.ZipFile, sheet_path: str, shared_strings: list[str]) -> list[dict[str, Any]]:
     root = ET.fromstring(zf.read(sheet_path))
     ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
-    rows: list[dict[str, Any]] = []
+    row_values: dict[int, dict[int, str]] = {}
+    max_column = 0
     for row in root.findall(f".//{ns}sheetData/{ns}row"):
-        cells: list[str] = []
+        row_index = int(row.attrib.get("r", "0"))
+        values: dict[int, str] = {}
         for cell in row.findall(f"{ns}c"):
-            cells.append(clean(cell_value(cell, shared_strings, ns)))
-        while cells and not cells[-1]:
-            cells.pop()
+            column_index = column_index_from_cell_ref(cell.attrib.get("r", ""))
+            if column_index is None:
+                column_index = len(values)
+            values[column_index] = clean(cell_value(cell, shared_strings, ns))
+            max_column = max(max_column, column_index + 1)
+        if values:
+            row_values[row_index] = values
+
+    apply_merged_cells(root, row_values, ns)
+    for values in row_values.values():
+        if values:
+            max_column = max(max_column, max(values) + 1)
+
+    rows: list[dict[str, Any]] = []
+    for row_index in sorted(row_values):
+        cells = [row_values[row_index].get(column_index, "") for column_index in range(max_column)]
         if any(cells):
-            rows.append({"row_index": int(row.attrib.get("r", "0")), "cells": cells})
+            rows.append({"row_index": row_index, "cells": cells})
     return rows
 
 
@@ -326,3 +359,86 @@ def cell_value(cell: ET.Element, shared_strings: list[str], ns: str) -> str:
         except (ValueError, IndexError):
             return raw
     return raw
+
+
+def apply_merged_cells(root: ET.Element, row_values: dict[int, dict[int, str]], ns: str) -> None:
+    for merge_cell in root.findall(f".//{ns}mergeCells/{ns}mergeCell"):
+        ref = merge_cell.attrib.get("ref", "")
+        bounds = merged_range_bounds(ref)
+        if bounds is None:
+            continue
+        start_row, start_column, end_row, end_column = bounds
+        value = row_values.get(start_row, {}).get(start_column, "")
+        for row_index in range(start_row, end_row + 1):
+            row = row_values.setdefault(row_index, {})
+            for column_index in range(start_column, end_column + 1):
+                row[column_index] = value
+
+
+def merged_range_bounds(value: str) -> tuple[int, int, int, int] | None:
+    if ":" not in value:
+        return None
+    start, end = value.split(":", 1)
+    start_position = cell_ref_position(start)
+    end_position = cell_ref_position(end)
+    if start_position is None or end_position is None:
+        return None
+    start_row, start_column = start_position
+    end_row, end_column = end_position
+    return start_row, start_column, end_row, end_column
+
+
+def cell_ref_position(value: str) -> tuple[int, int] | None:
+    match = re.fullmatch(r"([A-Za-z]+)(\d+)", value)
+    if not match:
+        return None
+    return int(match.group(2)), column_letters_to_index(match.group(1))
+
+
+def column_index_from_cell_ref(value: str) -> int | None:
+    position = cell_ref_position(value)
+    if position is None:
+        return None
+    return position[1]
+
+
+def column_letters_to_index(value: str) -> int:
+    index = 0
+    for char in value.upper():
+        index = index * 26 + ord(char) - ord("A") + 1
+    return index - 1
+
+
+def rectangularize(rows: list[list[str]]) -> list[list[str]]:
+    width = max((len(row) for row in rows), default=0)
+    return [row + [""] * (width - len(row)) for row in rows]
+
+
+def markdown_table(rows: list[list[str]]) -> str:
+    rows = rectangularize(rows)
+    if not rows:
+        return ""
+    header = rows[0]
+    divider = ["---"] * len(header)
+    rendered_rows = [render_markdown_row(header), render_markdown_row(divider)]
+    rendered_rows.extend(render_markdown_row(row) for row in rows[1:])
+    return "\n".join(rendered_rows)
+
+
+def table_text(rows: list[list[str]]) -> str:
+    return "\n".join(" | ".join(row) for row in rows)
+
+
+def render_markdown_row(cells: list[str]) -> str:
+    return "| " + " | ".join(escape_markdown_cell(cell) for cell in cells) + " |"
+
+
+def escape_markdown_cell(value: Any) -> str:
+    text = clean(value)
+    return text.replace("|", "\\|")
+
+
+def render_block_for_markdown_context(block: DocumentBlock) -> str:
+    markdown = str(block.metadata.get("markdown") or block.text)
+    anchor = str(block.metadata.get("source_anchor") or f"block:{block.block_id}")
+    return f"<!-- {anchor} -->\n{markdown}"

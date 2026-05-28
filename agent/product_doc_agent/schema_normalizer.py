@@ -24,6 +24,37 @@ APPLICATION_ATTRIBUTE_HINTS = {
 
 INACTIVE_STATUS_HINTS = ("停用", "停止申请", "停止使用", "已停", "废止", "下线")
 INVALID_CONTRACT_PERIOD_VALUES = {"线", "次", "月", "年", "元", "元/月", "元/年", "月/线", "年/线", "元/月/线", "元/年/线"}
+STANDARD_CURRENCY_VALUES = {"cny", "rmb", "人民币", "元", "￥", "¥"}
+KNOWN_MATERIAL_TYPES = {
+    "license",
+    "id_card",
+    "authorization",
+    "form",
+    "guarantee",
+    "contract",
+    "topology",
+    "commitment",
+    "other",
+}
+KNOWN_MATERIAL_FORMATS = {
+    "原件": "original",
+    "复印件": "copy",
+    "扫描件": "scan",
+    "电子版": "electronic",
+    "打印件": "printed",
+    "照片": "photo",
+}
+CONSTRAINT_TYPE_ALIASES = {
+    "准入条件": "eligibility",
+    "客户类型限制": "eligibility",
+    "额外要求": "required_condition",
+    "附加要求": "required_condition",
+    "排除条件": "exclusion",
+    "限制条件": "exclusion",
+    "合规要求": "compliance",
+    "推荐阻断": "recommendation_blocker",
+    "推荐阻断规则": "recommendation_blocker",
+}
 
 
 def normalize_to_module_schema(module_name: str, value: Any) -> Any:
@@ -231,6 +262,7 @@ class ProductDocumentNormalizer:
         issues.extend(self._remove_duplicate_application_constraints(product_document))
         issues.extend(self._split_composite_optional_packages(product_document))
         issues.extend(self._normalize_contract_period(product_document))
+        issues.extend(self._normalize_standard_values(product_document))
         self._fill_source_location_paths(product_document)
         return ProductDocumentNormalizationResult(product_document=product_document, issues=issues)
 
@@ -375,11 +407,157 @@ class ProductDocumentNormalizer:
             )
         return issues
 
+    def _normalize_standard_values(self, product_document: dict[str, Any]) -> list[dict[str, Any]]:
+        issues: list[dict[str, Any]] = []
+        issues.extend(normalize_package_values(product_document))
+        issues.extend(normalize_optional_package_values(product_document))
+        issues.extend(normalize_fee_rule_values(product_document))
+        issues.extend(normalize_material_values(product_document))
+        issues.extend(normalize_constraint_values(product_document))
+        return issues
+
     def _fill_source_location_paths(self, product_document: dict[str, Any]) -> None:
         source_path = str(product_document.get("document_info", {}).get("source_path", ""))
         if not source_path:
             return
         fill_source_path(product_document, source_path)
+
+
+def normalize_package_values(product_document: dict[str, Any]) -> list[dict[str, Any]]:
+    packages = product_document.get("base_package", {}).get("packages", [])
+    if not isinstance(packages, list):
+        return []
+    issues: list[dict[str, Any]] = []
+    for index, item in enumerate(packages):
+        if not isinstance(item, dict):
+            continue
+        if normalize_currency_field(item):
+            issues.append(normalization_issue(f"base_package.packages[{index}].currency", "normalized currency to CNY"))
+    return issues
+
+
+def normalize_optional_package_values(product_document: dict[str, Any]) -> list[dict[str, Any]]:
+    optional_packages = product_document.get("optional_packages", [])
+    if not isinstance(optional_packages, list):
+        return []
+    issues: list[dict[str, Any]] = []
+    for index, item in enumerate(optional_packages):
+        if not isinstance(item, dict):
+            continue
+        original_type = str(item.get("package_type", "")).strip()
+        normalized_type = normalize_optional_package_type(original_type, item)
+        if normalized_type != original_type:
+            item["package_type"] = normalized_type
+            issues.append(normalization_issue(f"optional_packages[{index}].package_type", f"normalized package_type to {normalized_type or 'empty'}"))
+    return issues
+
+
+def normalize_fee_rule_values(product_document: dict[str, Any]) -> list[dict[str, Any]]:
+    fee_rules = product_document.get("fee_and_term_rules", [])
+    if not isinstance(fee_rules, list):
+        return []
+    issues: list[dict[str, Any]] = []
+    for index, item in enumerate(fee_rules):
+        if not isinstance(item, dict):
+            continue
+        if normalize_currency_field(item):
+            issues.append(normalization_issue(f"fee_and_term_rules[{index}].currency", "normalized currency to CNY"))
+    return issues
+
+
+def normalize_material_values(product_document: dict[str, Any]) -> list[dict[str, Any]]:
+    materials = product_document.get("application_materials", [])
+    if not isinstance(materials, list):
+        return []
+    issues: list[dict[str, Any]] = []
+    for index, item in enumerate(materials):
+        if not isinstance(item, dict):
+            continue
+        original_type = str(item.get("material_type", "")).strip()
+        normalized_type = normalize_material_type(original_type, item)
+        if normalized_type != original_type:
+            item["material_type"] = normalized_type
+            issues.append(normalization_issue(f"application_materials[{index}].material_type", f"normalized material_type to {normalized_type}"))
+        if not item.get("format") and original_type in KNOWN_MATERIAL_FORMATS:
+            item["format"] = KNOWN_MATERIAL_FORMATS[original_type]
+            issues.append(normalization_issue(f"application_materials[{index}].format", f"moved material format from material_type to {item['format']}"))
+    return issues
+
+
+def normalize_constraint_values(product_document: dict[str, Any]) -> list[dict[str, Any]]:
+    constraints = product_document.get("eligibility_and_constraints", [])
+    if not isinstance(constraints, list):
+        return []
+    issues: list[dict[str, Any]] = []
+    for index, item in enumerate(constraints):
+        if not isinstance(item, dict):
+            continue
+        original_type = str(item.get("constraint_type", "")).strip()
+        normalized_type = CONSTRAINT_TYPE_ALIASES.get(original_type, original_type)
+        if normalized_type != original_type:
+            item["constraint_type"] = normalized_type
+            issues.append(normalization_issue(f"eligibility_and_constraints[{index}].constraint_type", f"normalized constraint_type to {normalized_type}"))
+        if not item.get("rule_source") and item.get("source_evidence"):
+            item["rule_source"] = "document"
+            issues.append(normalization_issue(f"eligibility_and_constraints[{index}].rule_source", "filled rule_source as document"))
+    return issues
+
+
+def normalize_currency_field(item: dict[str, Any]) -> bool:
+    value = str(item.get("currency", "")).strip()
+    if value and value.lower() in STANDARD_CURRENCY_VALUES and value != "CNY":
+        item["currency"] = "CNY"
+        return True
+    return False
+
+
+def normalize_optional_package_type(value: str, item: dict[str, Any]) -> str:
+    compact = compact_text(value).lower()
+    evidence = compact_text(" ".join(str(item.get(key, "")) for key in ("category", "name", "description", "fee_summary", "source_evidence")))
+    if compact in {"free_optional_package", "paid_optional_package", "benefit_package", ""}:
+        return value
+    if compact in {"optional", "optional_package", "可选", "可选包"}:
+        if "0元" in evidence or "免费" in evidence or "无月租" in evidence:
+            return "free_optional_package"
+        if "权益" in evidence:
+            return "benefit_package"
+        if "元" in evidence or "收费" in evidence:
+            return "paid_optional_package"
+        return ""
+    if "免费" in value:
+        return "free_optional_package"
+    if "收费" in value or "增值" in value:
+        return "paid_optional_package"
+    if "权益" in value:
+        return "benefit_package"
+    return value
+
+
+def normalize_material_type(value: str, item: dict[str, Any]) -> str:
+    if value in KNOWN_MATERIAL_TYPES:
+        return value
+    text = compact_text(" ".join(str(item.get(key, "")) for key in ("material_name", "notes", "source_evidence")))
+    if "营业执照" in text:
+        return "license"
+    if "身份证" in text or "证件" in text:
+        return "id_card"
+    if "授权" in text or "委托" in text or "介绍信" in text:
+        return "authorization"
+    if "担保" in text:
+        return "guarantee"
+    if "申请表" in text or "登记表" in text:
+        return "form"
+    if "合同" in text or "协议" in text:
+        return "contract"
+    if "拓扑" in text:
+        return "topology"
+    if "承诺" in text or "告知书" in text:
+        return "commitment"
+    return "other" if value else ""
+
+
+def normalization_issue(path: str, message: str) -> dict[str, Any]:
+    return {"severity": "warning", "path": path, "message": message}
 
 
 def collect_application_field_signatures(product_document: dict[str, Any]) -> tuple[set[str], set[str]]:

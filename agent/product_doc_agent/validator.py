@@ -226,6 +226,8 @@ def validate_against_schema(value: Any, schema: dict[str, Any], path: str = "$")
         )
         return issues
 
+    effective_type = _effective_schema_type(expected_type, value)
+
     enum_values = schema.get("enum")
     if enum_values is not None and value not in enum_values:
         issues.append(
@@ -238,7 +240,30 @@ def validate_against_schema(value: Any, schema: dict[str, Any], path: str = "$")
             }
         )
 
-    effective_type = _effective_schema_type(expected_type, value)
+    if effective_type in {"number", "integer"} and isinstance(value, (int, float)) and not isinstance(value, bool):
+        minimum = schema.get("minimum")
+        maximum = schema.get("maximum")
+        if minimum is not None and value < minimum:
+            issues.append(
+                {
+                    "severity": "error",
+                    "path": path,
+                    "message": "number is below minimum",
+                    "expected": f">= {minimum}",
+                    "actual": value,
+                }
+            )
+        if maximum is not None and value > maximum:
+            issues.append(
+                {
+                    "severity": "error",
+                    "path": path,
+                    "message": "number is above maximum",
+                    "expected": f"<= {maximum}",
+                    "actual": value,
+                }
+            )
+
     if effective_type == "object" and isinstance(value, dict):
         properties = schema.get("properties", {})
         required = schema.get("required", [])
@@ -281,6 +306,8 @@ def blocks_before_marker(source_blocks: list[Any], marker_patterns: tuple[str, .
     for block in source_blocks:
         text = getattr(block, "text", "")
         if any(pattern in text for pattern in marker_patterns):
+            if getattr(block, "block_type", "") in {"table", "sheet_table"}:
+                result.append(block)
             break
         result.append(block)
     return result
@@ -288,14 +315,11 @@ def blocks_before_marker(source_blocks: list[Any], marker_patterns: tuple[str, .
 
 def collect_required_application_labels(blocks: list[Any]) -> list[str]:
     labels: list[str] = []
-    for block in blocks:
-        if getattr(block, "block_type", "") != "table_row":
-            continue
-        text = getattr(block, "text", "")
+    for block, row in iter_table_rows(blocks):
+        text = row["text"]
         if "基础套餐申请信息" in text:
             break
-        cells = getattr(block, "metadata", {}).get("cells", [])
-        for cell in cells:
+        for cell in row["cells"]:
             label = extract_required_label(str(cell))
             if label and label not in labels:
                 labels.append(label)
@@ -351,10 +375,8 @@ def collect_application_field_signatures(product_document: dict[str, Any]) -> tu
 def collect_optional_package_row_names(blocks: list[Any]) -> list[str]:
     names: list[str] = []
     in_package_section = False
-    for block in blocks:
-        if getattr(block, "block_type", "") != "table_row":
-            continue
-        text = getattr(block, "text", "")
+    for block, row in iter_table_rows(blocks):
+        text = row["text"]
         if "基础套餐申请信息" in text:
             in_package_section = True
             continue
@@ -362,13 +384,34 @@ def collect_optional_package_row_names(blocks: list[Any]) -> list[str]:
             continue
         if "填表说明" in text:
             break
-        cells = getattr(block, "metadata", {}).get("cells", [])
+        cells = row["cells"]
         if not cells:
             continue
         name = normalize_optional_row_name(str(cells[0]))
         if name and name not in {"基础套餐", "套餐类型"} and name not in names:
             names.append(name)
     return names
+
+
+def iter_table_rows(blocks: list[Any]) -> list[tuple[Any, dict[str, Any]]]:
+    rows: list[tuple[Any, dict[str, Any]]] = []
+    for block in blocks:
+        block_type = getattr(block, "block_type", "")
+        if block_type == "table_row":
+            cells = getattr(block, "metadata", {}).get("cells", [])
+            rows.append((block, {"cells": cells, "text": getattr(block, "text", "")}))
+            continue
+        metadata_rows = getattr(block, "metadata", {}).get("rows", [])
+        if block_type not in {"table", "sheet_table"} or not isinstance(metadata_rows, list):
+            continue
+        for row in metadata_rows:
+            if not isinstance(row, dict):
+                continue
+            cells = row.get("cells", [])
+            if not isinstance(cells, list):
+                continue
+            rows.append((block, {"cells": cells, "text": " | ".join(str(cell) for cell in cells)}))
+    return rows
 
 
 def normalize_optional_row_name(value: str) -> str:

@@ -34,5 +34,6 @@ coverage.xml
 .pytest_cache/
 
 # Project specific generated data (Optional, uncomment if you want to ignore generated jsons)
-# data/product_doc_agent/review/*.json
-# data/product_doc_agent/published/*.json
+data/product_doc_agent/review/*.json
+data/product_doc_agent/published/*.json
+data/raw

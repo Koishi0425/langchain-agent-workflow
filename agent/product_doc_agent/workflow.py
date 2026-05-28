@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
 
-from agent.product_doc_agent.document_loader import DocumentBlock, DocumentLoader, LoadedDocument
+from agent.product_doc_agent.document_loader import DocumentBlock, DocumentLoader, LoadedDocument, render_block_for_markdown_context
 from agent.product_doc_agent.llm_extractor import EXTRACTION_MODULES, ProductDocumentLLMExtractor, run_async_from_sync
 from agent.product_doc_agent.merger import ProductDocumentMerger
 from agent.product_doc_agent.schema_normalizer import ProductDocumentNormalizer
@@ -94,8 +96,10 @@ class ProductDocAgentWorkflow:
             schema_warnings = product_document["extraction_meta"].setdefault("schema_warnings", [])
             schema_warnings.extend(issue.get("message", str(issue)) for issue in normalization_result.issues)
 
+        source_backfill_issues = backfill_source_locations(product_document, loaded_document.blocks)
         program_issues = self.validator.validate(product_document)
         program_issues.extend(self.validator.validate_source_coverage(product_document, loaded_document.blocks))
+        program_issues.extend(source_backfill_issues)
         for module_error in module_errors:
             program_issues.append(
                 {
@@ -207,7 +211,7 @@ def select_blocks_for_module(blocks: list[DocumentBlock], rule: dict[str, Any]) 
     stop_markers = tuple(str(marker).lower() for marker in rule.get("stop_markers", ()))
     for index, block in enumerate(blocks):
         text = block.text.lower()
-        if stop_markers and any(marker in text for marker in stop_markers):
+        if block.block_type not in {"table", "sheet_table"} and stop_markers and any(marker in text for marker in stop_markers):
             break
         if index < head_blocks or any(keyword in text for keyword in keywords):
             selected.append(block)
@@ -229,25 +233,125 @@ def render_blocks(blocks: list[DocumentBlock], *, max_chars: int) -> str:
     parts: list[str] = []
     total = 0
     for block in blocks:
-        item = {
-            "block_id": block.block_id,
-            "block_type": block.block_type,
-            "source_location": block.source_location,
-            "text": block.text,
-        }
-        rendered = repr(item)
+        rendered = render_block_for_markdown_context(block)
         if total + len(rendered) > max_chars:
-            parts.append(
-                repr(
-                    {
-                        "block_id": "context_truncated",
-                        "block_type": "warning",
-                        "source_location": {},
-                        "text": "模块相关上下文较长，后续块已截断。",
-                    }
-                )
-            )
+            remaining = max_chars - total
+            if remaining > 120:
+                parts.append(rendered[: remaining - 60].rstrip())
+            parts.append("<!-- block:context_truncated -->\n模块相关上下文较长，后续块已截断。")
             break
         parts.append(rendered)
         total += len(rendered)
-    return "\n".join(parts)
+    return "\n\n".join(parts)
+
+
+def backfill_source_locations(product_document: dict[str, Any], blocks: list[DocumentBlock]) -> list[dict[str, Any]]:
+    index = build_source_index(blocks)
+    issues: list[dict[str, Any]] = []
+    for path, item in iter_evidence_items(product_document):
+        evidence = str(item.get("source_evidence", "")).strip()
+        if not evidence:
+            continue
+        location = item.get("source_location")
+        if not needs_source_location_backfill(location):
+            continue
+        match = find_source_match(evidence, index)
+        if match is None:
+            issues.append(
+                {
+                    "severity": "warning",
+                    "path": f"{path}.source_location",
+                    "message": "could not backfill source_location from source_evidence",
+                }
+            )
+            continue
+        item["source_location"] = dict(match["source_location"])
+    return issues
+
+
+def build_source_index(blocks: list[DocumentBlock]) -> list[dict[str, Any]]:
+    index: list[dict[str, Any]] = []
+    for block in blocks:
+        rows = block.metadata.get("rows")
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                cells = row.get("cells", [])
+                text = " | ".join(str(cell) for cell in cells) if isinstance(cells, list) else str(cells)
+                source_location = row.get("source_location")
+                if isinstance(source_location, dict):
+                    index.append(
+                        {
+                            "block_id": block.block_id,
+                            "text": text,
+                            "normalized": normalize_match_text(text),
+                            "source_location": source_location,
+                        }
+                    )
+        index.append(
+            {
+                "block_id": block.block_id,
+                "text": block.text,
+                "normalized": normalize_match_text(block.text),
+                "source_location": block.source_location,
+            }
+        )
+    return index
+
+
+def iter_evidence_items(value: Any, path: str = "$") -> list[tuple[str, dict[str, Any]]]:
+    result: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(value, dict):
+        if "source_evidence" in value and "source_location" in value:
+            result.append((path, value))
+        for key, child in value.items():
+            result.extend(iter_evidence_items(child, f"{path}.{key}"))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            result.extend(iter_evidence_items(child, f"{path}[{index}]"))
+    return result
+
+
+def needs_source_location_backfill(location: Any) -> bool:
+    if not isinstance(location, dict):
+        return True
+    if not location.get("path"):
+        return True
+    granular_keys = ("page", "paragraph_index", "table_index", "row_index", "sheet_name")
+    return not any(location.get(key) not in (None, "") for key in granular_keys)
+
+
+def find_source_match(evidence: str, index: list[dict[str, Any]]) -> dict[str, Any] | None:
+    normalized_evidence = normalize_match_text(evidence)
+    if not normalized_evidence:
+        return None
+
+    best_item: dict[str, Any] | None = None
+    best_score = 0.0
+    for item in index:
+        normalized_text = item.get("normalized", "")
+        if not normalized_text:
+            continue
+        score = source_match_score(normalized_evidence, normalized_text)
+        if score > best_score:
+            best_score = score
+            best_item = item
+
+    return best_item if best_score >= 0.8 else None
+
+
+def source_match_score(evidence: str, text: str) -> float:
+    if evidence in text:
+        return 1.0
+    if text in evidence:
+        return min(0.95, len(text) / max(len(evidence), 1))
+    matcher = SequenceMatcher(None, evidence, text)
+    longest = matcher.find_longest_match(0, len(evidence), 0, len(text)).size
+    continuous_score = longest / max(len(evidence), 1)
+    ratio_score = matcher.ratio()
+    return max(continuous_score, ratio_score)
+
+
+def normalize_match_text(value: str) -> str:
+    return re.sub(r"[\s　|,，。；;：:、（）()\[\]【】《》<>\"'“”‘’_-]+", "", value or "")

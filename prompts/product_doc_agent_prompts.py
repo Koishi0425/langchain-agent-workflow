@@ -28,7 +28,7 @@ COMMON_EXTRACTION_RULES = f"""
 1. 只依据输入文档块，不要编造。
 2. 无法确定的字符串填 ""，数字填 null，布尔填 null，数组填 []，对象填 {{}}。
 3. 保留原文证据，source_evidence 必须是文档中真实出现的片段。
-4. source_location 必须来自文档块中的 source_location。
+4. source_location 如果上下文没有展示具体位置，可以填 {{}}；系统会根据 source_evidence 在后台回填来源位置。
 5. 同一事实不要重复输出；但不同套餐、不同费用、不同材料、不同条款必须分别输出。
 6. 不要把可选权益包误填到基础套餐字段。
 7. 不要把表单字段标签误当作办理材料，例如“身份证号码”不是“经办人身份证复印件”。
@@ -45,7 +45,8 @@ COMMON_EXTRACTION_RULES = f"""
 
 
 DOCUMENT_CONTEXT_TEMPLATE = """
-文档块如下。每个块都有 block_id、block_type、source_location 和 text。
+文档内容如下，已尽量转成 Markdown。段落会有轻量 block 锚点，表格只在表级别保留一个锚点。
+请重点阅读正文与 Markdown 表格；不要把 HTML 注释锚点当成业务内容。
 
 {document_blocks}
 """

@@ -28,7 +28,7 @@ class ProductDocumentMerger:
         meta = product_document["extraction_meta"]
         meta["source_file"] = document_metadata.get("source_path", "")
         meta["source_file_hash"] = document_metadata.get("source_file_hash", "")
-        meta["method"] = "llm_schema_module_extraction"
+        meta["method"] = "llm_schema_module_extraction_markdown_context"
         meta["review_status"] = "draft"
         return product_document
 
